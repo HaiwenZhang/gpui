@@ -2285,6 +2285,18 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.as_ref()?.gpu_specs()
     }
 
+    fn register_gpu_painter(
+        &self,
+        registration: gpui::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        let state = self.borrow();
+        let renderer = state
+            .renderer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("GPU renderer unavailable on this Wayland window"))?;
+        renderer.register_gpu_painter(registration)
+    }
+
     fn play_system_bell(&self) {
         let state = self.borrow();
         let surface = if state.surface_state.toplevel().is_some() {

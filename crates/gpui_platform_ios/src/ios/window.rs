@@ -1019,6 +1019,13 @@ impl PlatformWindow for IosWindow {
         None
     }
 
+    fn register_gpu_painter(
+        &self,
+        registration: gpui::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        self.renderer.lock().register_gpu_painter(registration)
+    }
+
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         // iOS handles IME positioning automatically
     }

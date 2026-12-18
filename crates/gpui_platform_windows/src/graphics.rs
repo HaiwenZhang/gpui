@@ -77,6 +77,13 @@ mod unavailable {
         pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
             match *self {}
         }
+
+        pub(crate) fn register_gpu_painter(
+            &mut self,
+            _registration: gpui::GpuPainterRegistration,
+        ) -> Result<()> {
+            match *self {}
+        }
     }
 }
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";

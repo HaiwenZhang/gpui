@@ -9,9 +9,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, GpuPainterRegistration, GpuResetReason, GpuSpecs,
+    MonochromeSprite, PaintSurface, PaintedPath, PathCurve, PathPaint, PathTile, PlatformAtlas,
+    PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, Size, SubpixelSprite, Underline,
+    WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
 use gpui_util::ResultExt;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
@@ -67,8 +68,9 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::gpu_painter::D3D11GpuPainterState;
 
-const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
+pub(crate) const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Where a renderer's frames go.
@@ -108,6 +110,7 @@ pub struct D3D11Renderer {
     direct_composition: Option<DirectComposition>,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
+    gpu_painter: D3D11GpuPainterState,
 
     width: u32,
     height: u32,
@@ -280,10 +283,22 @@ impl D3D11Renderer {
             direct_composition,
             font_rendering_params,
             invalidate_devices,
+            gpu_painter: D3D11GpuPainterState::default(),
             width: 1,
             height: 1,
             skip_draws: false,
         })
+    }
+
+    /// Registers an application GPU painter on this renderer's D3D11 device.
+    pub fn register_gpu_painter(&mut self, registration: GpuPainterRegistration) -> Result<()> {
+        let device = self
+            .devices
+            .as_ref()
+            .context("D3D11 device missing")?
+            .device
+            .clone();
+        self.gpu_painter.register(&device, registration)
     }
 
     /// Returns the atlas used to store sprites for this renderer.
@@ -400,6 +415,9 @@ impl D3D11Renderer {
     }
 
     pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
+        // Reset painters once per loss, before any recovery attempt, while the
+        // old device is still alive so they can release resources created on it.
+        self.gpu_painter.reset(GpuResetReason::DeviceReplaced);
         try_to_recover_from_device_lost(|| {
             self.handle_device_lost_impl(directx_devices)
                 .context("D3D11Renderer handling device lost")
@@ -483,6 +501,20 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        let gpu_preparation = if scene.gpu_paints.is_empty() {
+            gpui::GpuPaintPreparation::default()
+        } else {
+            let devices = self.devices.as_ref().context("devices missing")?;
+            let device = devices.device.clone();
+            let device_context = devices.device_context.clone();
+            self.gpu_painter.prepare(
+                &device,
+                &device_context,
+                &scene.gpu_paints,
+                [self.width, self.height],
+            )
+        };
+
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
         self.upload_scene_buffers(scene)?;
@@ -493,64 +525,115 @@ impl D3D11Renderer {
             .and_then(|devices| devices.annotation.clone())
             .filter(|annotation| unsafe { annotation.GetStatus().as_bool() });
 
-        if !scene.quads.is_empty() {
+        let has_gpu_paints = !scene.gpu_paints.is_empty();
+        if !has_gpu_paints && !scene.quads.is_empty() {
             let _annotation = annotation.as_ref().map(|annotation| {
                 Annotation::new(
                     annotation,
                     HSTRING::from(format!("opaque quads ({})", scene.quads.len())),
                 )
             });
-            self.draw_opaque_quads(scene.quads.len())?;
+            self.draw_opaque_quads_range(0, scene.quads.len())?;
         }
+
+        // When native GPU paints are present, split the opaque quad depth pre-pass
+        // at each `GpuPaints` boundary so opaque UI painted after a GPU viewport is
+        // drawn on top of it instead of being overwritten by the viewport's pass.
+        let mut opaque_quads_drawn_until: usize =
+            if has_gpu_paints { 0 } else { scene.quads.len() };
+        // Index in `scene.gpu_paints` of the first surface not yet drawn.
+        let mut next_gpu_paint: usize = 0;
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
-        for batch in scene.batches() {
+        let mut draw_batch = |this: &mut Self, batch: &PrimitiveBatch| -> Result<()> {
+            if has_gpu_paints
+                && !matches!(batch, PrimitiveBatch::GpuPaints(_))
+                && opaque_quads_drawn_until == quad_cursor as usize
+            {
+                let segment_end = scene.opaque_quads_end_before_gpu_paint(next_gpu_paint);
+                if segment_end > opaque_quads_drawn_until {
+                    let len = segment_end - opaque_quads_drawn_until;
+                    let _annotation = annotation.as_ref().map(|annotation| {
+                        Annotation::new(annotation, HSTRING::from(format!("opaque quads ({len})")))
+                    });
+                    this.set_viewport_depth_range(0.0, 1.0)?;
+                    this.draw_opaque_quads_range(opaque_quads_drawn_until, len)?;
+                    opaque_quads_drawn_until = segment_end;
+                }
+            }
+
             let _annotation = annotation
                 .as_ref()
                 .map(|annotation| Annotation::new(annotation, HSTRING::from(batch.label())));
 
             // Quad shaders assign each quad its own depth.
             // In every other batch type, the depth is fixed to the position of the quad cursor.
-            if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                self.set_viewport_depth_range(0.0, 1.0)?;
+            if matches!(batch, PrimitiveBatch::Quads(_)) {
+                this.set_viewport_depth_range(0.0, 1.0)?;
             } else {
                 let depth = quad_depth(quad_cursor, depth_scale);
-                self.set_viewport_depth_range(depth, depth)?;
+                this.set_viewport_depth_range(depth, depth)?;
             }
 
             match batch {
-                PrimitiveBatch::Shadows(range) => self.draw_shadows(range.start, range.len()),
+                PrimitiveBatch::Shadows(range) => this.draw_shadows(range.start, range.len()),
                 PrimitiveBatch::Quads(range) => {
                     quad_cursor += range.len() as u32;
-                    self.draw_quads(range.start, range.len())
+                    this.draw_quads(range.start, range.len())
                 }
                 PrimitiveBatch::Paths(range) => {
                     let tiles_start = path_tile_cursor;
-                    path_tile_cursor += scene.paths[range]
+                    path_tile_cursor += scene.paths[range.clone()]
                         .iter()
                         .map(PaintedPath::tile_count)
                         .sum::<usize>();
-                    self.draw_paths(tiles_start..path_tile_cursor)
+                    this.draw_paths(tiles_start..path_tile_cursor)
                 }
-                PrimitiveBatch::Underlines(range) => self.draw_underlines(range.start, range.len()),
+                PrimitiveBatch::Underlines(range) => {
+                    this.draw_underlines(range.start, range.len())
+                }
                 PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                    self.draw_monochrome_sprites(texture_id, range.start, range.len())
+                    this.draw_monochrome_sprites(*texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                    self.draw_subpixel_sprites(texture_id, range.start, range.len())
+                    this.draw_subpixel_sprites(*texture_id, range.start, range.len())
                 }
                 PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                    self.draw_polychrome_sprites(texture_id, range.start, range.len())
+                    this.draw_polychrome_sprites(*texture_id, range.start, range.len())
                 }
-                PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
+                PrimitiveBatch::Surfaces(range) => {
+                    this.draw_surfaces(&scene.surfaces[range.clone()])
+                }
+                PrimitiveBatch::GpuPaints(range) => {
+                    next_gpu_paint += range.len();
+                    let devices = this.devices.as_ref().context("devices missing")?;
+                    let device = devices.device.clone();
+                    let device_context = devices.device_context.clone();
+                    let color_target = this
+                        .resources
+                        .as_ref()
+                        .context("resources missing")?
+                        .render_target_view
+                        .clone()
+                        .context("render target view missing")?;
+                    this.gpu_painter.draw_range(
+                        &device,
+                        &device_context,
+                        &color_target,
+                        [this.width, this.height],
+                        &scene.gpu_paints,
+                        range.clone(),
+                        &gpu_preparation,
+                    )
+                }
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
             }
             .with_context(|| {
                 format!(
                     "scene too large:\
-                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces",
+                    {} paths, {} shadows, {} quads, {} underlines, {} mono, {} subpixel, {} poly, {} surfaces, {} gpu_paints",
                     scene.paths.len(),
                     scene.shadows.len(),
                     scene.quads.len(),
@@ -559,8 +642,13 @@ impl D3D11Renderer {
                     scene.subpixel_sprites.len(),
                     scene.polychrome_sprites.len(),
                     scene.surfaces.len(),
+                    scene.gpu_paints.len(),
                 )
-            })?;
+            })
+        };
+
+        for batch in scene.batches() {
+            draw_batch(self, &batch)?;
         }
         self.discard_depth_buffer();
         Ok(())
@@ -666,16 +754,17 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
+    fn draw_opaque_quads_range(&self, start: usize, len: usize) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        self.pipelines.opaque_quad_pipeline.draw(
+        self.pipelines.opaque_quad_pipeline.draw_range(
             &devices.device_context,
             &self.pipelines.quad_pipeline,
             self.globals
                 .batch_params_buffer
                 .as_ref()
                 .context("batch params buffer missing")?,
-            quad_count as u32,
+            start as u32,
+            len as u32,
         )
     }
 
@@ -1420,20 +1509,21 @@ impl OpaqueQuadPipeline {
 
     /// Draws every quad, last first. The vertex shader drops all but opaque
     /// rectangles.
-    fn draw(
+    fn draw_range(
         &self,
         device_context: &ID3D11DeviceContext,
         quad_pipeline: &PipelineState<Quad>,
         batch_params_buffer: &ID3D11Buffer,
-        quad_count: u32,
+        start: u32,
+        len: u32,
     ) -> Result<()> {
-        if quad_count == 0 {
+        if len == 0 {
             return Ok(());
         }
-        quad_pipeline.ensure_range(0, quad_count)?;
+        quad_pipeline.ensure_range(start, len)?;
         // Drawing front to back lets the depth test skip pixels that a later
         // quad already covers.
-        update_batch_start(device_context, batch_params_buffer, quad_count - 1)?;
+        update_batch_start(device_context, batch_params_buffer, start + len - 1)?;
         set_pipeline_state(
             device_context,
             slice::from_ref(&quad_pipeline.instances.view),
@@ -1443,13 +1533,17 @@ impl OpaqueQuadPipeline {
             &self.blend_state,
             &self.depth_stencil_state,
         );
-        unsafe { device_context.DrawInstanced(4, quad_count, 0, 0) };
+        // SAFETY: The pipeline state and instance view were just bound on this
+        // context, and `ensure_range` checked that `start..start + len` lies
+        // within the uploaded quad instance buffer.
+        unsafe { device_context.DrawInstanced(4, len, 0, 0) };
         Ok(())
     }
 }
 
 impl Drop for D3D11Renderer {
     fn drop(&mut self) {
+        self.gpu_painter.reset(GpuResetReason::WindowDestroyed);
         #[cfg(debug_assertions)]
         if let Some(devices) = &self.devices {
             report_live_objects(&devices.device).ok();

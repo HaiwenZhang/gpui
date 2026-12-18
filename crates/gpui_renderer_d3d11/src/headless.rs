@@ -88,6 +88,10 @@ impl gpui::PlatformHeadlessRenderer for D3D11HeadlessRenderer {
         self.renderer.sprite_atlas()
     }
 
+    fn register_gpu_painter(&mut self, registration: gpui::GpuPainterRegistration) -> Result<()> {
+        self.renderer.register_gpu_painter(registration)
+    }
+
     #[cfg(feature = "bench-support")]
     fn take_gpu_stats(&mut self) -> Result<gpui::GpuStats> {
         let stats = self.gpu_frame_profiler.take_stats()?;

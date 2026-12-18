@@ -2010,6 +2010,18 @@ impl PlatformWindow for X11Window {
         self.0.state.borrow().renderer.as_ref()?.gpu_specs()
     }
 
+    fn register_gpu_painter(
+        &self,
+        registration: gpui::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        let state = self.0.state.borrow();
+        let renderer = state
+            .renderer
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("GPU renderer unavailable on this X11 window"))?;
+        renderer.register_gpu_painter(registration)
+    }
+
     fn play_system_bell(&self) {
         // Volume 0% means don't increase or decrease from system volume
         let _ = self.0.xcb.bell(0);

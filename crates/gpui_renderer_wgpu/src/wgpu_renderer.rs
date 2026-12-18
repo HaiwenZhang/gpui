@@ -1,9 +1,10 @@
-use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext};
+use crate::{CompositorGpuHint, DeviceErrorState, WgpuAtlas, WgpuContext, gpu_painter};
 use anyhow::{Context as _, Result};
 use bytemuck::{Pod, Zeroable};
 use gpui::{
-    AtlasTextureId, Bounds, DevicePixels, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels,
-    Scene, Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
+    AtlasTextureId, Bounds, DevicePixels, GpuBackend, GpuDrawMode, GpuPainterRegistration,
+    GpuPainterRegistry, GpuResetReason, GpuSpecs, PaintedPath, PrimitiveBatch, ScaledPixels, Scene,
+    Size, get_gamma_correction_ratios, quad_depth, quad_depth_scale,
 };
 use gpui_util::collections::FxHashMap;
 use log::warn;
@@ -75,7 +76,13 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 struct DepthTexture {
     texture: wgpu::Texture,
     view: wgpu::TextureView,
+    transient: bool,
 }
+
+/// Consecutive frames without an OwnPass split after which a persistent depth
+/// texture goes back to transient, on devices that support transient
+/// attachments.
+const PERSISTENT_DEPTH_HYSTERESIS_FRAMES: u32 = 120;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -225,11 +232,8 @@ struct WgpuRendererCore {
     transient_attachments: bool,
     adapter_info: wgpu::AdapterInfo,
     depth_texture: Option<DepthTexture>,
-    /// Read by the headless renderer to create its render target.
-    #[cfg(all(
-        not(target_family = "wasm"),
-        any(test, feature = "bench-support", feature = "test-support")
-    ))]
+    /// Consecutive frames that didn't split the UI pass around an OwnPass.
+    frames_without_depth_split: u32,
     target_format: wgpu::TextureFormat,
     max_texture_size: u32,
 }
@@ -269,9 +273,21 @@ pub struct WgpuRenderer {
     observed_error_generation: u64,
     last_surface_error: Option<String>,
     needs_redraw: bool,
+    gpu_painter: GpuPainterRegistry,
+    /// Set once painters have been reset for the current device loss, so that
+    /// `recover` retries don't reset them again. A successful recovery replaces
+    /// the renderer, which clears it.
+    #[cfg(not(target_family = "wasm"))]
+    gpu_painters_reset_for_device_loss: bool,
 }
 
 impl WgpuRenderer {
+    /// Registers a native application GPU painter on this renderer's wgpu device.
+    pub fn register_gpu_painter(&self, registration: GpuPainterRegistration) -> anyhow::Result<()> {
+        registration.validate(GpuBackend::Wgpu)?;
+        self.gpu_painter.register(registration);
+        Ok(())
+    }
     fn core(&self) -> Option<&WgpuRendererCore> {
         match &self.state {
             RendererState::Ready { core, .. } | RendererState::Unconfigured { core } => Some(core),
@@ -522,7 +538,16 @@ impl WgpuRenderer {
             observed_error_generation: 0,
             last_surface_error: None,
             needs_redraw: false,
+            gpu_painter: GpuPainterRegistry::default(),
+            #[cfg(not(target_family = "wasm"))]
+            gpu_painters_reset_for_device_loss: false,
         })
+    }
+}
+
+impl Drop for WgpuRenderer {
+    fn drop(&mut self) {
+        self.gpu_painter.reset(GpuResetReason::WindowDestroyed);
     }
 }
 
@@ -1301,10 +1326,7 @@ impl WgpuRendererCore {
             transient_attachments: context.supports_transient_attachments(),
             adapter_info: context.adapter.get_info(),
             depth_texture: None,
-            #[cfg(all(
-                not(target_family = "wasm"),
-                any(test, feature = "bench-support", feature = "test-support")
-            ))]
+            frames_without_depth_split: 0,
             target_format,
             max_texture_size,
         }
@@ -1319,6 +1341,7 @@ impl WgpuRendererCore {
         surface_format: wgpu::TextureFormat,
         alpha_mode: wgpu::CompositeAlphaMode,
     ) {
+        self.target_format = surface_format;
         self.resources.pipelines = Self::create_pipelines(
             &self.resources.device,
             &self.resources.bind_group_layouts,
@@ -1412,13 +1435,8 @@ impl WgpuRendererCore {
             0,
             bytemuck::bytes_of(&globals),
         );
+        let has_gpu_paints = !scene.gpu_paints.is_empty();
         self.prepare_texture_bind_groups(scene);
-        self.ensure_depth_texture(size);
-        let depth_view = &self
-            .depth_texture
-            .as_ref()
-            .context("depth texture missing")?
-            .view;
         // Quads are written first, so their instance indices are their
         // indices in `scene.quads` on both transports, which the quad depths
         // rely on.
@@ -1431,36 +1449,41 @@ impl WgpuRendererCore {
                     label: Some("main_encoder"),
                 });
 
-        {
-            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main_pass"),
-                timestamp_writes: queries
-                    .as_deref_mut()
-                    .and_then(|queries| queries.timestamp_writes()),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: frame_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(clear_color),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                    view: depth_view,
-                    depth_ops: Some(wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(0.0),
-                        store: wgpu::StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            if let Some(queries) = queries.as_deref_mut() {
-                queries.pass_began(&mut pass);
-            }
-            pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+        let target_size = [size.width.0 as u32, size.height.0 as u32];
+        let gpu_preparation = if has_gpu_paints {
+            gpu_painter::prepare_scene(
+                &self.resources().device,
+                &self.resources().queue,
+                &mut encoder,
+                self.target_format,
+                &scene.gpu_paints,
+                target_size,
+            )
+        } else {
+            gpui::GpuPaintPreparation::default()
+        };
+        // Each OwnPass surface ends the UI pass, and the UI pass that resumes
+        // after it must load the depth written before it.
+        let own_pass_count = (0..scene.gpu_paints.len())
+            .filter(|&index| gpu_preparation.draw_mode(index) == Some(GpuDrawMode::OwnPass))
+            .count();
+        self.ensure_depth_texture(size, own_pass_count > 0);
+        let depth_view = &self
+            .depth_texture
+            .as_ref()
+            .context("depth texture missing")?
+            .view;
 
+        if !has_gpu_paints {
+            let mut pass = self.begin_ui_pass(
+                &mut encoder,
+                frame_view,
+                depth_view,
+                clear_color,
+                queries.as_deref_mut(),
+                true,
+                false,
+            );
             self.draw_instances(
                 &instance_bindings.quads,
                 &self.resources().pipelines.opaque_quads,
@@ -1473,99 +1496,197 @@ impl WgpuRendererCore {
             let mut quad_cursor: u32 = 0;
             let mut path_tile_cursor = 0;
             for batch in scene.batches() {
-                // Quad shaders assign each quad its own depth.
-                // In every other batch type, the depth is fixed to the position of the quad cursor.
-                let (minimum_depth, maximum_depth) = if matches!(&batch, PrimitiveBatch::Quads(_)) {
-                    (0.0, 1.0)
-                } else {
-                    let depth = quad_depth(quad_cursor, depth_scale);
-                    (depth, depth)
-                };
-                pass.set_viewport(
-                    0.0,
-                    0.0,
+                self.draw_ui_batch(
+                    scene,
+                    &instance_bindings,
+                    &batch,
                     viewport_width,
                     viewport_height,
-                    minimum_depth,
-                    maximum_depth,
-                );
-
-                match batch {
-                    PrimitiveBatch::Quads(range) => {
-                        quad_cursor += range.len() as u32;
-                        self.draw_instances(
-                            &instance_bindings.quads,
-                            &self.resources().pipelines.quads,
-                            instance_range(range),
-                            &mut pass,
-                        )
-                    }
-                    PrimitiveBatch::Shadows(range) => self.draw_instances(
-                        &instance_bindings.shadows,
-                        &self.resources().pipelines.shadows,
-                        instance_range(range),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::Paths(range) => {
-                        let tiles_start = path_tile_cursor;
-                        path_tile_cursor += scene.paths[range]
-                            .iter()
-                            .map(PaintedPath::tile_count)
-                            .sum::<usize>();
-                        self.draw_instances(
-                            &instance_bindings.path_tiles.tiles,
-                            &self.resources().pipelines.path_tiles,
-                            instance_range(tiles_start..path_tile_cursor),
-                            &mut pass,
-                        )
-                    }
-                    PrimitiveBatch::Underlines(range) => self.draw_instances(
-                        &instance_bindings.underlines,
-                        &self.resources().pipelines.underlines,
-                        instance_range(range),
-                        &mut pass,
-                    ),
-                    PrimitiveBatch::MonochromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.monochrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.mono_sprites,
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    PrimitiveBatch::SubpixelSprites { texture_id, range } => {
-                        let resources = self.resources();
-                        self.draw_sprites(
-                            &instance_bindings.subpixel_sprites,
-                            texture_id,
-                            resources
-                                .pipelines
-                                .subpixel_sprites
-                                .as_ref()
-                                .unwrap_or(&resources.pipelines.mono_sprites),
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    PrimitiveBatch::PolychromeSprites { texture_id, range } => {
-                        self.draw_sprites(
-                            &instance_bindings.polychrome_sprites,
-                            texture_id,
-                            &self.resources().pipelines.poly_sprites,
-                            instance_range(range),
-                            &mut pass,
-                        )?;
-                    }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
-                    PrimitiveBatch::Surfaces(_surfaces) => {}
-                    // Native views are only composited by the Metal renderer.
-                    PrimitiveBatch::NativeViews(_) => {}
-                }
+                    depth_scale,
+                    &mut quad_cursor,
+                    &mut path_tile_cursor,
+                    &mut pass,
+                )?;
             }
             if let Some(queries) = queries {
                 queries.pass_ending(&mut pass);
+            }
+        } else {
+            let quad_count = scene.quads.len();
+            let viewport_width = size.width.0 as f32;
+            let viewport_height = size.height.0 as f32;
+            let mut quad_cursor: u32 = 0;
+            let mut path_tile_cursor = 0;
+            // Opaque quads are drawn front to back once per run of batches
+            // between GPU paints, right before the run's first batch, so quads
+            // ordered after a GPU paint are drawn after it.
+            let mut opaque_quads_drawn_until: usize = 0;
+            let mut opaque_quads_pending = true;
+            // Index in `scene.gpu_paints` of the first surface not yet reached.
+            let mut next_gpu_paint: usize = 0;
+            let mut own_passes_remaining = own_pass_count;
+            // Whether a pass has cleared the frame yet.
+            let mut cleared = false;
+            // The open UI pass, if any. Its lifetime is erased so that it can be
+            // ended before an OwnPass surface encodes its own passes; wgpu checks
+            // at runtime that the encoder isn't used while the pass is open.
+            let mut ui_pass: Option<wgpu::RenderPass<'static>> = None;
+
+            for batch in scene.batches() {
+                let PrimitiveBatch::GpuPaints(surfaces) = batch else {
+                    let pass = ui_pass.get_or_insert_with(|| {
+                        let initial = !std::mem::replace(&mut cleared, true);
+                        // Only the last UI pass of the frame may discard depth.
+                        let store_depth = own_passes_remaining > 0;
+                        self.begin_ui_pass(
+                            &mut encoder,
+                            frame_view,
+                            depth_view,
+                            clear_color,
+                            queries.as_deref_mut(),
+                            initial,
+                            store_depth,
+                        )
+                        .forget_lifetime()
+                    });
+                    if std::mem::take(&mut opaque_quads_pending) {
+                        let opaque_quads_end =
+                            scene.opaque_quads_end_before_gpu_paint(next_gpu_paint);
+                        if opaque_quads_end > opaque_quads_drawn_until {
+                            pass.set_viewport(0.0, 0.0, viewport_width, viewport_height, 0.0, 1.0);
+                            self.draw_instances(
+                                &instance_bindings.quads,
+                                &self.resources().pipelines.opaque_quads,
+                                instance_range(
+                                    quad_count - opaque_quads_end
+                                        ..quad_count - opaque_quads_drawn_until,
+                                ),
+                                pass,
+                            );
+                            opaque_quads_drawn_until = opaque_quads_end;
+                        }
+                    }
+                    self.draw_ui_batch(
+                        scene,
+                        &instance_bindings,
+                        &batch,
+                        viewport_width,
+                        viewport_height,
+                        depth_scale,
+                        &mut quad_cursor,
+                        &mut path_tile_cursor,
+                        pass,
+                    )?;
+                    continue;
+                };
+
+                for surface_index in surfaces.clone() {
+                    let Some(mode) = gpu_preparation.draw_mode(surface_index) else {
+                        continue;
+                    };
+                    let surface = &scene.gpu_paints[surface_index];
+                    let target =
+                        surface
+                            .draw
+                            .target(target_size, surface.bounds, surface.content_mask, 1);
+                    let [_, _, width, height] = target.scissor_rect();
+                    let visible = width > 0 && height > 0;
+                    let resources = self.resources();
+                    match mode {
+                        GpuDrawMode::SharedPass => {
+                            let pass = ui_pass.get_or_insert_with(|| {
+                                let initial = !std::mem::replace(&mut cleared, true);
+                                let store_depth = own_passes_remaining > 0;
+                                self.begin_ui_pass(
+                                    &mut encoder,
+                                    frame_view,
+                                    depth_view,
+                                    clear_color,
+                                    queries.as_deref_mut(),
+                                    initial,
+                                    store_depth,
+                                )
+                                .forget_lifetime()
+                            });
+                            if visible {
+                                // Errors are recorded on the painter's status.
+                                let _ = surface.draw.handle.invoke(|painter| {
+                                    gpu_painter::draw_in_pass(
+                                        &resources.device,
+                                        self.target_format,
+                                        Some(DEPTH_FORMAT),
+                                        &resources.globals_bind_group,
+                                        painter,
+                                        target,
+                                        surface.draw.data.as_ref(),
+                                        pass,
+                                    )
+                                });
+                            }
+                        }
+                        GpuDrawMode::OwnPass => {
+                            own_passes_remaining -= 1;
+                            if let Some(mut pass) = ui_pass.take() {
+                                if let Some(queries) = queries.as_deref_mut() {
+                                    queries.pass_ending(&mut pass);
+                                }
+                            } else if !cleared {
+                                // Clear the frame before the painter draws into it.
+                                let mut pass = self.begin_ui_pass(
+                                    &mut encoder,
+                                    frame_view,
+                                    depth_view,
+                                    clear_color,
+                                    queries.as_deref_mut(),
+                                    true,
+                                    true,
+                                );
+                                cleared = true;
+                                if let Some(queries) = queries.as_deref_mut() {
+                                    queries.pass_ending(&mut pass);
+                                }
+                            }
+                            if visible {
+                                // Errors are recorded on the painter's status.
+                                let _ = surface.draw.handle.invoke(|painter| {
+                                    gpu_painter::draw_own_pass(
+                                        &resources.device,
+                                        &resources.queue,
+                                        &mut encoder,
+                                        frame_view,
+                                        self.target_format,
+                                        painter,
+                                        target,
+                                        surface.draw.data.as_ref(),
+                                    )
+                                });
+                            }
+                        }
+                    }
+                }
+                next_gpu_paint = surfaces.end;
+                opaque_quads_pending = true;
+            }
+
+            if let Some(mut pass) = ui_pass.take() {
+                if let Some(queries) = queries {
+                    queries.pass_ending(&mut pass);
+                }
+            } else if !cleared {
+                // Every surface failed preparation or was clipped out and the
+                // scene has nothing else to draw: still clear the frame.
+                let mut pass = self.begin_ui_pass(
+                    &mut encoder,
+                    frame_view,
+                    depth_view,
+                    clear_color,
+                    queries.as_deref_mut(),
+                    true,
+                    false,
+                );
+                if let Some(queries) = queries {
+                    queries.pass_ending(&mut pass);
+                }
             }
         }
 
@@ -1575,16 +1696,195 @@ impl WgpuRendererCore {
         Ok(())
     }
 
-    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>) {
+    fn draw_ui_batch(
+        &self,
+        scene: &Scene,
+        instance_bindings: &InstanceBindings,
+        batch: &PrimitiveBatch,
+        viewport_width: f32,
+        viewport_height: f32,
+        depth_scale: f32,
+        quad_cursor: &mut u32,
+        path_tile_cursor: &mut usize,
+        pass: &mut wgpu::RenderPass<'_>,
+    ) -> Result<()> {
+        // Quad shaders assign each quad its own depth.
+        // In every other batch type, the depth is fixed to the position of the quad cursor.
+        let (minimum_depth, maximum_depth) = if matches!(batch, PrimitiveBatch::Quads(_)) {
+            (0.0, 1.0)
+        } else {
+            let depth = quad_depth(*quad_cursor, depth_scale);
+            (depth, depth)
+        };
+        pass.set_viewport(
+            0.0,
+            0.0,
+            viewport_width,
+            viewport_height,
+            minimum_depth,
+            maximum_depth,
+        );
+
+        match batch {
+            PrimitiveBatch::Quads(range) => {
+                *quad_cursor += range.len() as u32;
+                self.draw_instances(
+                    &instance_bindings.quads,
+                    &self.resources().pipelines.quads,
+                    instance_range(range.clone()),
+                    pass,
+                )
+            }
+            PrimitiveBatch::Shadows(range) => self.draw_instances(
+                &instance_bindings.shadows,
+                &self.resources().pipelines.shadows,
+                instance_range(range.clone()),
+                pass,
+            ),
+            PrimitiveBatch::Paths(range) => {
+                let tiles_start = *path_tile_cursor;
+                *path_tile_cursor += scene.paths[range.clone()]
+                    .iter()
+                    .map(PaintedPath::tile_count)
+                    .sum::<usize>();
+                self.draw_instances(
+                    &instance_bindings.path_tiles.tiles,
+                    &self.resources().pipelines.path_tiles,
+                    instance_range(tiles_start..*path_tile_cursor),
+                    pass,
+                )
+            }
+            PrimitiveBatch::Underlines(range) => self.draw_instances(
+                &instance_bindings.underlines,
+                &self.resources().pipelines.underlines,
+                instance_range(range.clone()),
+                pass,
+            ),
+            PrimitiveBatch::MonochromeSprites { texture_id, range } => {
+                self.draw_sprites(
+                    &instance_bindings.monochrome_sprites,
+                    *texture_id,
+                    &self.resources().pipelines.mono_sprites,
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::SubpixelSprites { texture_id, range } => {
+                let resources = self.resources();
+                self.draw_sprites(
+                    &instance_bindings.subpixel_sprites,
+                    *texture_id,
+                    resources
+                        .pipelines
+                        .subpixel_sprites
+                        .as_ref()
+                        .unwrap_or(&resources.pipelines.mono_sprites),
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            PrimitiveBatch::PolychromeSprites { texture_id, range } => {
+                self.draw_sprites(
+                    &instance_bindings.polychrome_sprites,
+                    *texture_id,
+                    &self.resources().pipelines.poly_sprites,
+                    instance_range(range.clone()),
+                    pass,
+                )?;
+            }
+            // Surfaces are macOS-only for video playback and are not
+            // implemented by the WGPU renderer.
+            PrimitiveBatch::Surfaces(_surfaces) => {}
+            // Native views are only composited by the Metal renderer.
+            PrimitiveBatch::NativeViews(_) => {}
+            PrimitiveBatch::GpuPaints(_) => unreachable!(),
+        }
+        Ok(())
+    }
+
+    fn begin_ui_pass<'pass, 'q>(
+        &self,
+        encoder: &'pass mut wgpu::CommandEncoder,
+        frame_view: &'pass wgpu::TextureView,
+        depth_view: &'pass wgpu::TextureView,
+        clear_color: wgpu::Color,
+        mut queries: Option<&'q mut (dyn FrameQueries + 'static)>,
+        initial: bool,
+        preserve_depth: bool,
+    ) -> wgpu::RenderPass<'pass> {
+        let color_load = if initial {
+            wgpu::LoadOp::Clear(clear_color)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_load = if initial {
+            wgpu::LoadOp::Clear(0.0)
+        } else {
+            wgpu::LoadOp::Load
+        };
+        let depth_store = if preserve_depth {
+            wgpu::StoreOp::Store
+        } else {
+            wgpu::StoreOp::Discard
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("main_pass"),
+            timestamp_writes: queries
+                .as_deref_mut()
+                .and_then(|queries| queries.timestamp_writes()),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: frame_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: color_load,
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: depth_load,
+                    store: depth_store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        if let Some(queries) = queries {
+            queries.pass_began(&mut pass);
+        }
+        pass.set_bind_group(0, &self.resources().globals_bind_group, &[]);
+        pass
+    }
+
+    /// Ensures a depth texture of `size` exists. `needs_persistent_depth` is
+    /// set when the frame splits its UI pass around OwnPass GPU paints, which
+    /// stores and reloads depth, so it can't use a transient attachment.
+    ///
+    /// A persistent texture switches back to transient only after
+    /// [`PERSISTENT_DEPTH_HYSTERESIS_FRAMES`] frames without a split, so that
+    /// an OwnPass surface scrolling in and out doesn't reallocate it each time.
+    fn ensure_depth_texture(&mut self, size: Size<DevicePixels>, needs_persistent_depth: bool) {
+        if needs_persistent_depth {
+            self.frames_without_depth_split = 0;
+        } else {
+            self.frames_without_depth_split = self.frames_without_depth_split.saturating_add(1);
+        }
         let width = size.width.0 as u32;
         let height = size.height.0 as u32;
+        let want_transient = self.transient_attachments && !needs_persistent_depth;
         if let Some(depth_texture) = &self.depth_texture
             && depth_texture.texture.width() == width
             && depth_texture.texture.height() == height
         {
-            return;
+            let keep_persistent = !depth_texture.transient
+                && self.frames_without_depth_split < PERSISTENT_DEPTH_HYSTERESIS_FRAMES;
+            if depth_texture.transient == want_transient || keep_persistent {
+                return;
+            }
         }
-        let usage = if self.transient_attachments {
+        let usage = if want_transient {
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TRANSIENT_ATTACHMENT
         } else {
             wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -1608,7 +1908,11 @@ impl WgpuRendererCore {
                 texture_binding_view_dimension: None,
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.depth_texture = Some(DepthTexture { texture, view });
+        self.depth_texture = Some(DepthTexture {
+            texture,
+            view,
+            transient: want_transient,
+        });
     }
 
     fn write_instances(
@@ -2165,6 +2469,7 @@ impl WgpuRenderer {
     }
 
     pub fn destroy(&mut self) {
+        self.gpu_painter.reset(GpuResetReason::WindowDestroyed);
         // Release surface-bound GPU resources eagerly so the underlying native
         // window can be destroyed before the renderer itself is dropped.
         self.state = RendererState::Released;
@@ -2194,6 +2499,14 @@ impl WgpuRenderer {
         W: HasWindowHandle + HasDisplayHandle + std::fmt::Debug + Send + Sync + Clone + 'static,
     {
         let gpu_context = self.context.as_ref().expect("recover requires gpu_context");
+
+        // Notify painters to release old device resources before dropping the
+        // old device/context. Recovery can fail and be retried every frame, so
+        // only do this once per loss.
+        if !self.gpu_painters_reset_for_device_loss {
+            self.gpu_painter.reset(GpuResetReason::DeviceReplaced);
+            self.gpu_painters_reset_for_device_loss = true;
+        }
 
         // Check if another window already recovered the context
         let needs_new_context = gpu_context
@@ -2251,7 +2564,7 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
-        *self = Self::new_internal(
+        let mut replacement = Self::new_internal(
             Some(gpu_context.clone()),
             context,
             surface,
@@ -2260,6 +2573,8 @@ impl WgpuRenderer {
             self.compositor_gpu,
             self.atlas.clone(),
         )?;
+        replacement.gpu_painter = std::mem::take(&mut self.gpu_painter);
+        *self = replacement;
         self.set_subpixel_layout(is_bgr);
 
         log::info!("GPU recovery complete");
@@ -2298,9 +2613,20 @@ pub struct WgpuHeadlessRenderer {
     core: WgpuRendererCore,
     render_target: Option<HeadlessRenderTarget>,
     observed_error_generation: u64,
+    gpu_painter: GpuPainterRegistry,
     /// `None` when the device supports neither timestamp nor pipeline statistics queries.
     #[cfg(feature = "bench-support")]
     gpu_frame_profiler: Option<GpuFrameProfiler>,
+}
+
+#[cfg(all(
+    not(target_family = "wasm"),
+    any(test, feature = "bench-support", feature = "test-support")
+))]
+impl Drop for WgpuHeadlessRenderer {
+    fn drop(&mut self) {
+        self.gpu_painter.reset(GpuResetReason::WindowDestroyed);
+    }
 }
 
 /// Measures frames submitted by `render_scene` with GPU queries: a start and end
@@ -2540,6 +2866,7 @@ impl WgpuHeadlessRenderer {
             core,
             render_target: None,
             observed_error_generation,
+            gpu_painter: GpuPainterRegistry::default(),
             #[cfg(feature = "bench-support")]
             gpu_frame_profiler,
         })
@@ -2779,6 +3106,12 @@ impl gpui::PlatformHeadlessRenderer for WgpuHeadlessRenderer {
 
     fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.core.atlas.clone()
+    }
+
+    fn register_gpu_painter(&mut self, registration: GpuPainterRegistration) -> anyhow::Result<()> {
+        registration.validate(GpuBackend::Wgpu)?;
+        self.gpu_painter.register(registration);
+        Ok(())
     }
 
     #[cfg(feature = "bench-support")]

@@ -41,6 +41,7 @@ find-msvc-tools.workspace = true
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 image.workspace = true
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
 
 [package.metadata.docs.rs]
 targets = ["x86_64-pc-windows-msvc"]

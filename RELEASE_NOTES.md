@@ -42,6 +42,7 @@ renames **Unreleased** to the version and date, and starts a new empty
 
 ### Added
 
+- gpui: Add native GPU painter integration (`GpuPainter`, `Window::register_gpu_painter`, `Window::paint_gpu`) with backend context extensions in `gpui_renderer_d3d11`, `gpui_renderer_wgpu`, and `gpui_platform_apple` so applications can encode custom shaders and 3D viewports ordered alongside GPUI primitives without adding graphics SDK dependencies to `gpui`. Metal and wgpu support both `GpuDrawMode::SharedPass` and `GpuDrawMode::OwnPass`; Direct3D 11 supports only `OwnPass`.
 - gpui_platform: `current_headless_renderer` returns a Direct3D 11 renderer on Windows, so headless screenshot tests and GPU benchmarks run there with the same pipelines that draw windows. ([#282](https://github.com/zed-industries/gpui/pull/282))
 
 ### Changed

@@ -3,6 +3,7 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+mod gpu_painter;
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 mod headless;
 
@@ -17,6 +18,10 @@ use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 pub use directx_renderer::D3D11Renderer;
+pub use gpu_painter::{
+    D3D11GpuPaintContextExt, D3D11GpuPrepareContextExt, D3D11PaintContext, D3D11PaintContextFamily,
+    D3D11PrepareContext, D3D11PrepareContextFamily,
+};
 #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
 pub use headless::D3D11HeadlessRenderer;
 

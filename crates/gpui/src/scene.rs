@@ -5,9 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, HitboxId, Hsla,
-    NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size, TimedTransformation,
-    bounds_tree::BoundsTree,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, GpuPaintSurface,
+    HitboxId, Hsla, NativeViewId, Path, PathTiles, Pixels, Point, Radians, ScaledPixels, Size,
+    TimedTransformation, bounds_tree::BoundsTree,
 };
 use smallvec::SmallVec;
 use std::{
@@ -43,9 +43,10 @@ struct Layer {
     bounds: Bounds<ScaledPixels>,
     max_kind: PrimitiveKind,
     max_shared_kind: PrimitiveKind,
-    /// Whether a native view was painted in the layer, which then can't be
-    /// drawn as one: what was painted after the view has to cover it.
-    has_native_view: bool,
+    /// Whether a native view or GPU painter surface was painted in the layer,
+    /// which then can't be drawn as one: what was painted after it has to
+    /// cover it.
+    has_ordered_boundary: bool,
 }
 
 #[derive(Default)]
@@ -63,6 +64,7 @@ pub struct Scene {
     pub subpixel_sprites: Vec<SubpixelSprite>,
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
+    pub gpu_paints: Vec<GpuPaintSurface>,
     pub native_views: Vec<PaintNativeView>,
     animations: Vec<SpriteAnimation>,
 }
@@ -82,6 +84,7 @@ impl Scene {
         self.subpixel_sprites.clear();
         self.polychrome_sprites.clear();
         self.surfaces.clear();
+        self.gpu_paints.clear();
         self.native_views.clear();
         self.animations.clear();
     }
@@ -139,7 +142,7 @@ impl Scene {
             bounds: Bounds::default(),
             max_kind: PrimitiveKind::Shadow,
             max_shared_kind: PrimitiveKind::NativeView,
-            has_native_view: false,
+            has_ordered_boundary: false,
         });
         self.paint_operations.push(PaintOperation::StartLayer);
     }
@@ -158,8 +161,8 @@ impl Scene {
         if layer.primitives.is_empty() {
             return;
         }
-        if layer.has_native_view {
-            self.insert_layer_around_native_views(layer);
+        if layer.has_ordered_boundary {
+            self.insert_layer_around_ordered_boundaries(layer);
             return;
         }
         let order =
@@ -173,20 +176,25 @@ impl Scene {
         }
     }
 
-    /// Inserts a layer that a native view was painted in.
+    /// Inserts a layer that contains a native view or native GPU paint.
     ///
     /// A layer's primitives share one place in the drawing order, where they
-    /// are drawn by kind and not in the order they were painted. A native
-    /// view erases what is drawn before it, so the layer is inserted in parts:
-    /// what was painted before each view, the view, and what was painted after.
-    fn insert_layer_around_native_views(&mut self, layer: Layer) {
+    /// are drawn by kind and not in the order they were painted. Native views
+    /// erase what is drawn before them and GPU paints may write over earlier
+    /// primitives and be covered by later UI, so the layer is inserted in
+    /// parts: what was painted before each boundary, the boundary itself, and
+    /// what was painted after.
+    fn insert_layer_around_ordered_boundaries(&mut self, layer: Layer) {
         let mut part = Vec::new();
         for index in layer.primitives.into_iter().flatten() {
             let PaintOperation::Primitive(primitive) = &self.paint_operations[index] else {
                 continue;
             };
             let primitive = primitive.clone();
-            if primitive.kind() == PrimitiveKind::NativeView {
+            if matches!(
+                primitive.kind(),
+                PrimitiveKind::NativeView | PrimitiveKind::GpuPaint
+            ) {
                 self.insert_layer_part(std::mem::take(&mut part));
                 self.insert_layer_part(vec![primitive]);
             } else {
@@ -235,7 +243,8 @@ impl Scene {
             layer.bounds = layer.bounds.join(&clipped_bounds);
             layer.max_kind = layer.max_kind.max(kind);
             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
+            layer.has_ordered_boundary |=
+                matches!(kind, PrimitiveKind::NativeView | PrimitiveKind::GpuPaint);
             let index = self.paint_operations.len();
             match layer.primitives.last_mut() {
                 Some(range) if range.end == index => range.end += 1,
@@ -275,6 +284,10 @@ impl Scene {
             Primitive::Surface(mut surface) => {
                 surface.order = order;
                 self.surfaces.push(surface);
+            }
+            Primitive::GpuPaint(mut surface) => {
+                surface.order = order;
+                self.gpu_paints.push(surface);
             }
             Primitive::NativeView(native_view) => self.native_views.push(PaintNativeView {
                 order,
@@ -320,6 +333,7 @@ impl Scene {
             (sprite.order, sprite.tile.texture_id.index)
         });
         self.surfaces.sort_by_key(|surface| surface.order);
+        self.gpu_paints.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
         self.keep_first_painted_native_views();
@@ -387,8 +401,27 @@ impl Scene {
             polychrome_sprites_iter: self.polychrome_sprites.iter().peekable(),
             surfaces_start: 0,
             surfaces_iter: self.surfaces.iter().peekable(),
+            gpu_paints_start: 0,
+            gpu_paints_iter: self.gpu_paints.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+        }
+    }
+
+    /// Returns the end index in [`Self::quads`] of all quads ordered before
+    /// `self.gpu_paints[next_gpu_paint]`, or `self.quads.len()` when no GPU
+    /// paints remain.
+    ///
+    /// Both `self.quads` and `self.gpu_paints` must already be sorted by
+    /// [`Self::finish`]. Because `PrimitiveKind::Quad < PrimitiveKind::GpuPaint`,
+    /// every quad with `quad.order <= surface.order` precedes that surface.
+    #[doc(hidden)]
+    pub fn opaque_quads_end_before_gpu_paint(&self, next_gpu_paint: usize) -> usize {
+        match self.gpu_paints.get(next_gpu_paint) {
+            Some(surface) => self
+                .quads
+                .partition_point(|quad| quad.order <= surface.order),
+            None => self.quads.len(),
         }
     }
 }
@@ -462,6 +495,7 @@ pub(crate) enum PrimitiveKind {
     SubpixelSprite,
     PolychromeSprite,
     Surface,
+    GpuPaint,
     NativeView,
 }
 
@@ -499,6 +533,7 @@ pub enum Primitive {
     SubpixelSprite(SubpixelSprite),
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
+    GpuPaint(GpuPaintSurface),
     NativeView(PaintNativeView),
 }
 
@@ -514,6 +549,7 @@ impl Primitive {
             Primitive::SubpixelSprite(_) => PrimitiveKind::SubpixelSprite,
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
+            Primitive::GpuPaint(_) => PrimitiveKind::GpuPaint,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
         }
     }
@@ -528,6 +564,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.bounds,
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
+            Primitive::GpuPaint(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
         }
     }
@@ -556,6 +593,7 @@ impl Primitive {
             Primitive::SubpixelSprite(sprite) => &sprite.content_mask,
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
+            Primitive::GpuPaint(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
         }
     }
@@ -585,6 +623,8 @@ struct BatchIterator<'a> {
     polychrome_sprites_iter: Peekable<slice::Iter<'a, PolychromeSprite>>,
     surfaces_start: usize,
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
+    gpu_paints_start: usize,
+    gpu_paints_iter: Peekable<slice::Iter<'a, GpuPaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
 }
@@ -622,6 +662,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.surfaces_iter.peek().map(|s| s.order),
                 PrimitiveKind::Surface,
+            ),
+            (
+                self.gpu_paints_iter.peek().map(|surface| surface.order),
+                PrimitiveKind::GpuPaint,
             ),
             (
                 self.native_views_iter
@@ -774,6 +818,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                 self.surfaces_start = surfaces_end;
                 Some(PrimitiveBatch::Surfaces(surfaces_start..surfaces_end))
             }
+            PrimitiveKind::GpuPaint => {
+                let gpu_paints_start = self.gpu_paints_start;
+                let mut gpu_paints_end = gpu_paints_start + 1;
+                self.gpu_paints_iter.next();
+                while self
+                    .gpu_paints_iter
+                    .next_if(|surface| (surface.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    gpu_paints_end += 1;
+                }
+                self.gpu_paints_start = gpu_paints_end;
+                Some(PrimitiveBatch::GpuPaints(gpu_paints_start..gpu_paints_end))
+            }
             PrimitiveKind::NativeView => {
                 let native_views_start = self.native_views_start;
                 let mut native_views_end = native_views_start + 1;
@@ -794,7 +852,7 @@ impl<'a> Iterator for BatchIterator<'a> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 #[cfg_attr(
     all(
         any(target_os = "linux", target_os = "freebsd"),
@@ -822,6 +880,7 @@ pub enum PrimitiveBatch {
         range: Range<usize>,
     },
     Surfaces(Range<usize>),
+    GpuPaints(Range<usize>),
     NativeViews(Range<usize>),
 }
 
@@ -855,6 +914,7 @@ impl PrimitiveBatch {
                 )
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
+            Self::GpuPaints(range) => format!("gpu paints ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
         }
     }
@@ -1177,6 +1237,12 @@ pub struct PaintSurface {
 impl From<PaintSurface> for Primitive {
     fn from(surface: PaintSurface) -> Self {
         Primitive::Surface(surface)
+    }
+}
+
+impl From<GpuPaintSurface> for Primitive {
+    fn from(surface: GpuPaintSurface) -> Self {
+        Primitive::GpuPaint(surface)
     }
 }
 

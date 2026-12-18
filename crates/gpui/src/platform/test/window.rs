@@ -773,6 +773,18 @@ impl PlatformWindow for TestWindow {
         None
     }
 
+    fn register_gpu_painter(
+        &self,
+        registration: crate::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        let mut state = self.0.lock();
+        if let Some(renderer) = &mut state.renderer {
+            renderer.register_gpu_painter(registration)
+        } else {
+            crate::gpu_painter::unavailable(registration)
+        }
+    }
+
     fn window_decorations(&self) -> Decorations {
         self.0.lock().decorations
     }

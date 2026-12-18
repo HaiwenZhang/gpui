@@ -1494,6 +1494,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_client_corner_radii(&self, _radii: Corners<Pixels>) {}
     fn gpu_specs(&self) -> Option<GpuSpecs>;
+    fn register_gpu_painter(
+        &self,
+        registration: crate::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        crate::gpu_painter::unavailable(registration)
+    }
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>);
 
@@ -1573,6 +1579,11 @@ pub trait PlatformHeadlessRenderer {
 
     /// Returns the sprite atlas used by this renderer.
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
+
+    /// Registers a native GPU painter on this headless renderer, if supported.
+    fn register_gpu_painter(&mut self, registration: crate::GpuPainterRegistration) -> Result<()> {
+        crate::gpu_painter::unavailable(registration)
+    }
 
     /// Waits for frames submitted by [`Self::render_scene`] since the last call to
     /// finish, then returns their GPU statistics. Fails with [`GpuStatsUnsupported`]

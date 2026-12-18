@@ -1089,6 +1089,22 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow().gpu_specs().log_err()
     }
 
+    fn register_gpu_painter(
+        &self,
+        registration: gpui::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        // Registration can be requested from app code that runs while the
+        // renderer is already borrowed (for example during a draw), so report
+        // the conflict instead of panicking.
+        self.state
+            .renderer
+            .try_borrow_mut()
+            .map_err(|_| {
+                anyhow::anyhow!("cannot register a GPU painter while the window renderer is in use")
+            })?
+            .register_gpu_painter(registration)
+    }
+
     fn update_ime_position(&self, bounds: Bounds<Pixels>) {
         let scale_factor = self.state.scale_factor.get();
         let caret_position = POINT {

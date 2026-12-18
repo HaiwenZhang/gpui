@@ -7,6 +7,7 @@
 
 mod dispatcher;
 pub mod display_link;
+mod gpu_painter;
 pub mod keychain;
 mod metal_atlas;
 pub mod metal_renderer;
@@ -20,6 +21,11 @@ mod text_system;
 use objc2::MainThreadMarker;
 
 pub use dispatcher::{AppleActivity, AppleDispatcher};
+pub use gpu_painter::{
+    MetalDrawContext, MetalDrawContextFamily, MetalGpuPaintContextExt, MetalGpuPassContextExt,
+    MetalGpuPrepareContextExt, MetalPaintContext, MetalPaintContextFamily, MetalPrepareContext,
+    MetalPrepareContextFamily,
+};
 #[cfg(feature = "font-kit")]
 pub use text_system::AppleTextSystem;
 

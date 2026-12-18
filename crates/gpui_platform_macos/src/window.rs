@@ -2316,6 +2316,13 @@ impl PlatformWindow for MacWindow {
         None
     }
 
+    fn register_gpu_painter(
+        &self,
+        registration: gpui::GpuPainterRegistration,
+    ) -> anyhow::Result<()> {
+        self.0.lock().renderer.register_gpu_painter(registration)
+    }
+
     fn debug_state(&self) -> serde_json::Value {
         let state = self.0.lock();
         let window = state.native_window();

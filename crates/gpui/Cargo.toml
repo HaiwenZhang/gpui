@@ -190,8 +190,39 @@ gpui_scheduler = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 proptest.workspace = true
 
+[target.'cfg(target_os = "windows")'.dev-dependencies]
+gpui_renderer_d3d11.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dxgi_Common",
+] }
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
+gpui_renderer_wgpu.workspace = true
+
 [target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui_platform_apple.workspace = true
 objc2.workspace = true
+objc2-foundation = { workspace = true, features = ["NSString"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "MTLAllocation",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
 
 [target.'cfg(target_family = "wasm")'.dev-dependencies]
 gpui_platform_web.workspace = true
@@ -208,6 +239,14 @@ ignored = [
     "objc2-metal",
     "windows-capture",
 ]
+
+[[example]]
+name = "cad_viewport"
+path = "examples/cad_viewport.rs"
+
+[[example]]
+name = "cad_offscreen_viewport"
+path = "examples/cad_offscreen_viewport.rs"
 
 [[example]]
 name = "native_view"
